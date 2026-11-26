@@ -29,38 +29,11 @@ const PSBT_V2_DEFAULT_CORE_VERSION: u64 = 320000;
 /// version 2 PSBTs by default.
 fn defaults_to_psbt_v2(core_version: u64) -> bool { core_version >= PSBT_V2_DEFAULT_CORE_VERSION }
 
-/// Builds the walletcreatefundedpsbt arguments that request a version 0 PSBT
-/// and let the wallet choose the inputs.
-///
-/// The first five match what bitcoind-async-client sends. Arguments: inputs,
-/// outputs, locktime, options, bip32derivs, version, psbt_version.
-fn funded_psbt_v0_params(
-    outputs: &[CreateRawTransactionOutput],
-    locktime: u32,
-    options: &WalletCreateFundedPsbtOptions,
-) -> Result<[serde_json::Value; 7]> {
-    Ok([
-        serde_json::json!([]),
-        serde_json::to_value(outputs).context("Failed to serialize outputs")?,
-        serde_json::json!(locktime),
-        serde_json::to_value(options).context("Failed to serialize options")?,
-        serde_json::Value::Null,
-        serde_json::Value::Null,
-        serde_json::json!(0),
-    ])
-}
-
 /// The part of the getnetworkinfo result used to tell Bitcoin Core versions
 /// apart.
 #[derive(Debug, serde::Deserialize)]
 struct NetworkInfo {
     version: u64,
-}
-
-/// The part of the walletcreatefundedpsbt result used by `create_psbt`.
-#[derive(Debug, serde::Deserialize)]
-struct FundedPsbt {
-    psbt: String,
 }
 
 #[derive(Clone)]
@@ -135,36 +108,28 @@ impl BitcoindWallet {
             })
             .collect::<Vec<_>>();
 
+        // Bitcoin Core 32 returns a version 2 PSBT by default, which
+        // rust-bitcoin cannot parse, so ask it for version 0. Older versions
+        // reject the psbt_version argument, so only send it to Core 32+.
+        let psbt_version = defaults_to_psbt_v2(self.core_version()?).then_some(0);
+
         // Sync wrapper around async call - use tokio handle to avoid deadlock
-        let funded = if defaults_to_psbt_v2(self.core_version()?) {
-            // rust-bitcoin cannot parse the version 2 PSBT this node returns
-            // by default.
-            // TODO: use the typed call once bitcoind-async-client can pass
-            // psbt_version.
-            let params = funded_psbt_v0_params(&outputs, locktime, &options)?;
-            let result: FundedPsbt = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(async { self.rpc.call_raw("walletcreatefundedpsbt", &params).await })
+        let funded = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                self.rpc
+                    .wallet_create_funded_psbt_with_psbt_version(
+                        &[], // inputs
+                        &outputs,
+                        Some(locktime),
+                        Some(options),
+                        None,
+                        psbt_version,
+                    )
+                    .await
             })
-            .context("Failed to create funded PSBT")?;
-            result.psbt
-        } else {
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    self.rpc
-                        .wallet_create_funded_psbt(
-                            &[], // inputs
-                            &outputs,
-                            Some(locktime),
-                            Some(options),
-                            None,
-                        )
-                        .await
-                })
-            })?
-            .psbt
-            .to_string()
-        };
+        })?
+        .psbt
+        .to_string();
 
         let processed = tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current()
@@ -369,34 +334,5 @@ mod tests {
         assert!(!defaults_to_psbt_v2(310100));
         assert!(defaults_to_psbt_v2(320000));
         assert!(defaults_to_psbt_v2(320100));
-    }
-
-    #[test]
-    fn funded_psbt_params_request_version_0() -> Result<()> {
-        let outputs = [CreateRawTransactionOutput::AddressAmount {
-            address: "bcrt1q0ql9q6egpxx52vv8fm3xhhgz2cxr874tgfznc5".to_string(),
-            amount: 0.001,
-        }];
-        let options = WalletCreateFundedPsbtOptions {
-            fee_rate: Some(FeeRate::from_sat_per_kwu(375)),
-            lock_unspents: Some(true),
-            replaceable: None,
-            conf_target: None,
-        };
-
-        let params = funded_psbt_v0_params(&outputs, 101, &options)?;
-
-        assert_eq!(params[0], serde_json::json!([]));
-        assert_eq!(
-            params[1],
-            serde_json::json!([{ "bcrt1q0ql9q6egpxx52vv8fm3xhhgz2cxr874tgfznc5": 0.001 }])
-        );
-        assert_eq!(params[2], serde_json::json!(101));
-        // 375 sat/kwu is 1.5 sat/vB, the unit of Bitcoin Core's fee_rate option.
-        assert_eq!(params[3], serde_json::json!({ "fee_rate": 1.5, "lockUnspents": true }));
-        assert_eq!(params[4], serde_json::Value::Null);
-        assert_eq!(params[5], serde_json::Value::Null);
-        assert_eq!(params[6], serde_json::json!(0));
-        Ok(())
     }
 }
