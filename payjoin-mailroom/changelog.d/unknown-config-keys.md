@@ -1,0 +1,1 @@
+- Reject unknown keys in the config file, such as a misspelled setting, instead of silently ignoring them. The error names each key, and a section for a feature the build does not include names that feature. Unknown `PJ_` environment variables are still ignored

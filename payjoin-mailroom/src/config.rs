@@ -350,12 +350,64 @@ impl Config {
 
     fn load<F>(file: File<F, FileFormat>, env: Environment) -> Result<Self, ConfigError>
     where
-        File<F, FileFormat>: Source + Send + Sync + 'static,
+        File<F, FileFormat>: Source + Clone + Send + Sync + 'static,
     {
+        let file_only = config::Config::builder().add_source(file.clone()).build()?;
         // Sources added later override earlier ones, so environment
         // variables take precedence over the file.
-        config::Config::builder().add_source(file).add_source(env).build()?.try_deserialize()
+        let merged = config::Config::builder().add_source(file).add_source(env).build()?;
+        let mut ignored = Vec::new();
+        let config = serde_ignored::deserialize(merged, |path| {
+            // serde_ignored writes `?` for each `Option` it passes through,
+            // as in `v1.?.key`; the file has no such segment.
+            let path = path.to_string();
+            ignored.push(
+                path.split('.').filter(|segment| *segment != "?").collect::<Vec<_>>().join("."),
+            )
+        })?;
+        // Every PJ_ variable is read, including ones meant for other tools,
+        // so only keys that come from the file are reported.
+        let unknown: Vec<String> = ignored
+            .into_iter()
+            .filter(|path| file_only.get::<config::Value>(path).is_ok())
+            .collect();
+        if unknown.is_empty() {
+            Ok(config)
+        } else {
+            Err(unknown_keys_error(&unknown))
+        }
     }
+}
+
+/// Settings that exist only when the mailroom is built with a feature, with
+/// the name of that feature.
+const FEATURE_GATED_KEYS: &[(&str, &str)] = &[
+    ("acme", "acme"),
+    ("access_control", "access-control"),
+    ("telemetry", "telemetry"),
+    ("v1.blocked_addresses_path", "access-control"),
+    ("v1.blocked_addresses_url", "access-control"),
+    ("v1.blocked_addresses_refresh_secs", "access-control"),
+];
+
+/// An error naming each key in the config file that no setting reads, such
+/// as a misspelled name, which would otherwise be silently ignored.
+fn unknown_keys_error(paths: &[String]) -> ConfigError {
+    let keys: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            let feature = FEATURE_GATED_KEYS.iter().find(|(key, _)| {
+                path == key || path.strip_prefix(key).is_some_and(|rest| rest.starts_with('.'))
+            });
+            match feature {
+                Some((_, feature)) => format!(
+                    "`{path}` (needs the `{feature}` feature, which this build does not include)"
+                ),
+                None => format!("`{path}`"),
+            }
+        })
+        .collect();
+    ConfigError::Message(format!("unknown setting in the config file: {}", keys.join(", ")))
 }
 
 /// Environment variables with a prefix of PJ. Nested values are separated
@@ -428,6 +480,53 @@ mod tests {
     }
 
     #[test]
+    fn unknown_keys_in_the_file_are_rejected() {
+        let err = load("timeout_secs = 10", &[]).expect_err("rejects").to_string();
+        assert!(err.contains("unknown setting in the config file: `timeout_secs`"), "{err}");
+
+        let err = load("[ohttp_relay]\nextra_allowed_purpose = [\"x\"]", &[])
+            .expect_err("rejects")
+            .to_string();
+        assert!(err.contains("`ohttp_relay.extra_allowed_purpose`"), "{err}");
+
+        let err = load("timeout_secs = 10\nmailbox_tl = 60", &[]).expect_err("rejects").to_string();
+        assert!(err.contains("`timeout_secs`") && err.contains("`mailbox_tl`"), "{err}");
+
+        // Inside an optional section.
+        let err =
+            load("[v1]\nblocked_adresses_path = \"x\"", &[]).expect_err("rejects").to_string();
+        assert!(err.contains("`v1.blocked_adresses_path`"), "{err}");
+    }
+
+    #[test]
+    fn unrelated_env_vars_are_ignored() {
+        let config = load("timeout = 10", &[("PJ_UNRELATED_THING", "1"), ("PJ_TIMEOUT", "20")])
+            .expect("loads");
+        assert_eq!(config.timeout, Duration::from_secs(20));
+    }
+
+    #[cfg(not(feature = "acme"))]
+    #[test]
+    fn section_for_a_missing_feature_names_the_feature() {
+        let err = load("[acme]\ndomains = [\"payjo.in\"]\ncontact = []", &[])
+            .expect_err("rejects")
+            .to_string();
+        assert!(err.contains("`acme` (needs the `acme` feature"), "{err}");
+    }
+
+    #[cfg(not(feature = "access-control"))]
+    #[test]
+    fn v1_screening_without_access_control_names_the_feature() {
+        let err = load("[v1]\nblocked_addresses_refresh_secs = 60", &[])
+            .expect_err("rejects")
+            .to_string();
+        assert!(
+            err.contains("`v1.blocked_addresses_refresh_secs` (needs the `access-control`"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn zero_durations_are_rejected() {
         assert!(load("timeout = 0", &[]).is_err());
         assert!(load("mailbox_ttl = 0", &[]).is_err());
@@ -495,6 +594,17 @@ mod tests {
         ] {
             assert!(load(&telemetry_toml(endpoint, "token"), &[]).is_err(), "{endpoint}");
         }
+    }
+
+    #[cfg(feature = "telemetry")]
+    #[test]
+    fn unknown_key_in_a_section_is_rejected() {
+        let toml = format!("{}\nexport_interval = 5", telemetry_toml("https://x.io", "token"));
+        let err = load(&toml, &[]).expect_err("rejects").to_string();
+        assert!(
+            err.contains("unknown setting in the config file: `telemetry.export_interval`"),
+            "{err}"
+        );
     }
 
     #[cfg(feature = "telemetry")]
